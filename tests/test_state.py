@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from cronometer_assistant.auth import AuthError, SessionFile
+import cronometer_assistant.auth as auth_module
+from cronometer_assistant.auth import (
+    AuthError,
+    SessionExpiredError,
+    SessionFile,
+    login_command,
+    notify_session_expired,
+)
 from cronometer_assistant.nutrition import ValidationError
+from cronometer_assistant.server import _err
 from cronometer_assistant.state import AssistantState
 
 
@@ -80,6 +90,46 @@ class StateTests(unittest.TestCase):
             os.chmod(sdir / "session.json", 0o644)
             with self.assertRaises(AuthError):
                 sf.read()
+
+    def test_login_command_and_session_expiry_notification(self):
+        session_path = Path("/tmp/cronometer-test/session.json")
+        with mock.patch.object(auth_module, "_systemd_user_unit", return_value=None):
+            cmd = login_command(session_path)
+            self.assertIn(sys.executable, cmd)
+            self.assertIn("-m cronometer_assistant login --session", cmd)
+            self.assertIn(str(session_path), cmd)
+            self.assertNotIn("systemctl", cmd)
+
+        with mock.patch.object(
+            auth_module, "_systemd_user_unit", return_value="cronometer-assistant.service"
+        ):
+            svc_cmd = login_command(session_path)
+            self.assertTrue(
+                svc_cmd.endswith("&& systemctl --user restart cronometer-assistant.service")
+            )
+
+            with (
+                mock.patch.object(auth_module, "_last_notified_at", None),
+                mock.patch(
+                    "cronometer_assistant.auth.shutil.which", return_value="/usr/bin/notify-send"
+                ),
+                mock.patch("cronometer_assistant.auth.subprocess.run") as run_mock,
+            ):
+                self.assertTrue(notify_session_expired(session_path))
+                self.assertFalse(notify_session_expired(session_path))  # rate-limited
+                run_mock.assert_called_once()
+                argv = run_mock.call_args.args[0]
+                self.assertEqual(argv[0], "/usr/bin/notify-send")
+                self.assertIn(svc_cmd, argv[-1])
+
+        with mock.patch("cronometer_assistant.auth.shutil.which", return_value=None):
+            self.assertFalse(notify_session_expired(session_path, force=True))
+
+        with mock.patch("cronometer_assistant.server.notify_session_expired") as notify_mock:
+            _err(SessionExpiredError("expired"), session_path=session_path, notify=False)
+            notify_mock.assert_not_called()
+            _err(SessionExpiredError("expired"), session_path=session_path, notify=True)
+            notify_mock.assert_called_once_with(session_path)
 
 
 if __name__ == "__main__":

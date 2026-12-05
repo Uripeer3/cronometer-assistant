@@ -7,6 +7,7 @@ import json
 import logging
 import weakref
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -17,7 +18,7 @@ from cronometer_mcp.client import CronometerError
 from mcp.server.fastmcp import FastMCP
 
 from . import __version__
-from .auth import AuthError, SessionExpiredError
+from .auth import AuthError, SessionExpiredError, login_command, notify_session_expired
 from .nutrition import ValidationError
 from .service import CronometerAssistant
 from .tools.core_tools import register_core_tools
@@ -50,13 +51,19 @@ def _ok(data: dict[str, Any]) -> str:
     return paging.fit({"ok": True, **data})
 
 
-def _err(error: Exception) -> str:
-    if isinstance(error, (SessionExpiredError, ValidationError, AuthError, CronometerError)):
+def _err(error: Exception, *, session_path: Path | None = None, notify: bool = False) -> str:
+    if isinstance(error, SessionExpiredError):
+        if notify:
+            notify_session_expired(session_path)
+        msg = str(error)
+    elif isinstance(error, (ValidationError, AuthError, CronometerError)):
         msg = str(error)
     elif isinstance(error, httpx.HTTPStatusError):
         code = error.response.status_code
         if code in (401, 403):
-            msg = "Cronometer rejected the session. Run `cronometer-assistant login` locally."
+            if notify:
+                notify_session_expired(session_path)
+            msg = f"Cronometer rejected the session. Run `{login_command(session_path)}` locally."
         elif code == 429:
             msg = "Cronometer rate limit reached. Wait a moment and retry."
         else:
@@ -78,6 +85,7 @@ def create_server(
     include_tracking: bool = False,
     host: str = "127.0.0.1",
     port: int = 8765,
+    notify_on_auth_error: bool = False,
 ) -> FastMCP:
     """Create the FastMCP server with cleanly separated tool tiers.
 
@@ -99,6 +107,8 @@ def create_server(
         weakref.WeakKeyDictionary()
     )
 
+    session_path = getattr(assistant.client, "session_path", None)
+
     async def run(fn, *args, **kwargs) -> str:
         loop = asyncio.get_running_loop()
         limiter = limiters.get(loop)
@@ -109,7 +119,7 @@ def create_server(
             result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=limiter)
             return _ok(result)
         except Exception as error:
-            return _err(error)
+            return _err(error, session_path=session_path, notify=notify_on_auth_error)
 
     register_core_tools(mcp, assistant, run)
     if include_extras:

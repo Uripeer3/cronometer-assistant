@@ -11,10 +11,14 @@ import getpass
 import json
 import logging
 import os
+import shlex
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -24,6 +28,10 @@ from cronometer_mcp.client import CronometerClient, CronometerError
 
 logger = logging.getLogger(__name__)
 
+_NOTIFY_COOLDOWN_SECONDS = 3600.0
+_notify_lock = threading.Lock()
+_last_notified_at: float | None = None
+
 
 class AuthError(Exception):
     """Authentication or session configuration error safe to surface."""
@@ -31,6 +39,68 @@ class AuthError(Exception):
 
 class SessionExpiredError(AuthError):
     """Raised when the cached Cronometer session is missing or rejected."""
+
+
+def _systemd_user_unit() -> str | None:
+    """Return the active systemd user .service unit name, if running inside one."""
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in cgroup.splitlines():
+        path = line.rsplit(":", 1)[-1]
+        unit = path.rsplit("/", 1)[-1]
+        if "user@" in path and unit.endswith(".service") and not unit.startswith("user@"):
+            return unit
+    return None
+
+
+def login_command(session_path: Path | None = None) -> str:
+    """Return the exact copy-pasteable terminal command to refresh Cronometer login."""
+    cmd = [sys.executable, "-m", "cronometer_assistant", "login"]
+    if session_path is not None:
+        cmd.extend(["--session", str(session_path.absolute())])
+    line = shlex.join(cmd)
+    unit = _systemd_user_unit()
+    if unit:
+        line = f"{line} && systemctl --user restart {shlex.quote(unit)}"
+    return line
+
+
+def notify_session_expired(session_path: Path | None = None, *, force: bool = False) -> bool:
+    """Send a rate-limited desktop notification with the exact re-login command."""
+    global _last_notified_at
+    notifier = shutil.which("notify-send")
+    if not notifier:
+        return False
+    now = time.monotonic()
+    with _notify_lock:
+        if (
+            not force
+            and _last_notified_at is not None
+            and now - _last_notified_at < _NOTIFY_COOLDOWN_SECONDS
+        ):
+            return False
+        _last_notified_at = now
+    command = login_command(session_path)
+    try:
+        subprocess.run(
+            [
+                notifier,
+                "--app-name=Cronometer Assistant",
+                "--hint=string:x-canonical-private-synchronous:cronometer-assistant-auth",
+                "Cronometer session expired",
+                f"Run in terminal:\n{command}",
+            ],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 def validate_timezone(value: object) -> str:
@@ -177,7 +247,7 @@ class CronometerSessionClient(CronometerClient):
         if not self._interactive:
             raise SessionExpiredError(
                 "Cronometer session is missing or expired. "
-                "Run `cronometer-assistant login` in your terminal."
+                f"Run `{login_command(self._session_file.path)}` in your terminal."
             )
         if not sys.stdin.isatty():
             raise AuthError("Run `cronometer-assistant login` in an interactive terminal")
@@ -194,7 +264,7 @@ class CronometerSessionClient(CronometerClient):
         if not self._interactive:
             raise SessionExpiredError(
                 "Cronometer session is missing or expired. "
-                "Run `cronometer-assistant login` in your terminal."
+                f"Run `{login_command(self._session_file.path)}` in your terminal."
             )
         credentials = self._get_credentials()
         original_getter = self._get_credentials
@@ -233,6 +303,10 @@ class CronometerSessionClient(CronometerClient):
     ):
         with self._lock:
             return super()._request_v3(method, path, json_body=json_body, _retried=_retried)
+
+    @property
+    def session_path(self) -> Path:
+        return self._session_file.path
 
     @property
     def account_timezone(self) -> str | None:
