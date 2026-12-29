@@ -192,6 +192,6 @@ Private runtime files live under `data/` (git-ignored):
   ```
 
 Common fixes:
-- **Session expired:** Run `.venv/bin/python -m cronometer_assistant login` and restart the server.
+- **Session expired:** On supported Linux desktops, click the notification and press Enter in the terminal to sign in. A successful login also restarts the assistant when it runs as a systemd user service. Otherwise, run `.venv/bin/python -m cronometer_assistant login` and restart the server manually.
 - **Permission error on session path:** Run `chmod 700 data/cronometer-session && chmod 600 data/cronometer-session/session.json`.
 - **Stale tools in ChatGPT:** Restart the service, click refresh on the connector, and start a new chat.

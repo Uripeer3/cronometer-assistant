@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -113,14 +114,24 @@ class StateTests(unittest.TestCase):
                 mock.patch(
                     "cronometer_assistant.auth.shutil.which", return_value="/usr/bin/notify-send"
                 ),
-                mock.patch("cronometer_assistant.auth.subprocess.run") as run_mock,
+                mock.patch("cronometer_assistant.auth.subprocess.Popen") as popen,
             ):
                 self.assertTrue(notify_session_expired(session_path))
                 self.assertFalse(notify_session_expired(session_path))  # rate-limited
-                run_mock.assert_called_once()
-                argv = run_mock.call_args.args[0]
-                self.assertEqual(argv[0], "/usr/bin/notify-send")
-                self.assertIn(svc_cmd, argv[-1])
+                popen.assert_called_once()
+                self.assertEqual(
+                    popen.call_args.args[0],
+                    [
+                        sys.executable,
+                        "-m",
+                        "cronometer_assistant._notify",
+                        "/usr/bin/notify-send",
+                        svc_cmd,
+                    ],
+                )
+                for stream in ("stdin", "stdout", "stderr"):
+                    self.assertEqual(popen.call_args.kwargs[stream], subprocess.DEVNULL)
+                self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
         with mock.patch("cronometer_assistant.auth.shutil.which", return_value=None):
             self.assertFalse(notify_session_expired(session_path, force=True))
@@ -130,6 +141,15 @@ class StateTests(unittest.TestCase):
             notify_mock.assert_not_called()
             _err(SessionExpiredError("expired"), session_path=session_path, notify=True)
             notify_mock.assert_called_once_with(session_path)
+
+    def test_helper_spawn_failure_does_not_consume_cooldown(self):
+        with (
+            mock.patch.object(auth_module, "_last_notified_at", None),
+            mock.patch.object(auth_module.shutil, "which", return_value="/bin/notify-send"),
+            mock.patch.object(auth_module.subprocess, "Popen", side_effect=OSError()),
+        ):
+            self.assertFalse(notify_session_expired())
+            self.assertIsNone(auth_module._last_notified_at)
 
 
 if __name__ == "__main__":

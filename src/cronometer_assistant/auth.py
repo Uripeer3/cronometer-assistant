@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cronometer_mcp.client import CronometerClient, CronometerError
 
+from ._notify import _systemd_user_unit
+
 logger = logging.getLogger(__name__)
 
 _NOTIFY_COOLDOWN_SECONDS = 3600.0
@@ -41,20 +43,6 @@ class SessionExpiredError(AuthError):
     """Raised when the cached Cronometer session is missing or rejected."""
 
 
-def _systemd_user_unit() -> str | None:
-    """Return the active systemd user .service unit name, if running inside one."""
-    try:
-        cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
-    except OSError:
-        return None
-    for line in cgroup.splitlines():
-        path = line.rsplit(":", 1)[-1]
-        unit = path.rsplit("/", 1)[-1]
-        if "user@" in path and unit.endswith(".service") and not unit.startswith("user@"):
-            return unit
-    return None
-
-
 def login_command(session_path: Path | None = None) -> str:
     """Return the exact copy-pasteable terminal command to refresh Cronometer login."""
     cmd = [sys.executable, "-m", "cronometer_assistant", "login"]
@@ -68,7 +56,7 @@ def login_command(session_path: Path | None = None) -> str:
 
 
 def notify_session_expired(session_path: Path | None = None, *, force: bool = False) -> bool:
-    """Send a rate-limited desktop notification with the exact re-login command."""
+    """Start a rate-limited desktop notification without waiting for a click."""
     global _last_notified_at
     notifier = shutil.which("notify-send")
     if not notifier:
@@ -81,25 +69,25 @@ def notify_session_expired(session_path: Path | None = None, *, force: bool = Fa
             and now - _last_notified_at < _NOTIFY_COOLDOWN_SECONDS
         ):
             return False
+        # The helper must outlive a short-lived `check` and never inherit MCP stdio.
+        try:
+            helper = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "cronometer_assistant._notify",
+                    notifier,
+                    login_command(session_path),
+                ],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return False
         _last_notified_at = now
-    command = login_command(session_path)
-    try:
-        subprocess.run(
-            [
-                notifier,
-                "--app-name=Cronometer Assistant",
-                "--hint=string:x-canonical-private-synchronous:cronometer-assistant-auth",
-                "Cronometer session expired",
-                f"Run in terminal:\n{command}",
-            ],
-            check=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
+    threading.Thread(target=helper.wait, daemon=True).start()
     return True
 
 
